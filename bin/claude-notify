@@ -3,15 +3,22 @@
 # Sends a macOS notification for a Claude Code hook event. The message is the
 # first argument and the hook payload arrives on standard input.
 #
+# Sessions that nobody attends never notify. Claude Code marks them with
+# `CLAUDE_CODE_SESSION_ATTENDED=0`, which covers every `claude -p` run including
+# the ones an agent starts as part of its own work.
+#
 # The `Stop` event fires at the end of every agent turn rather than only when
 # the user has to act. A turn also ends while background work is still running,
-# and Claude Code wakes the agent again only if that work exits. Nothing in the
-# payload says whether it will, since a build exits soon but a dev server never
-# does. So a `Stop` with work in flight hands off to a detached watcher that
-# notifies only if the session is still idle after a delay. Claude Code writes a
-# `queue-operation` enqueue entry to the transcript before every new turn, which
-# is how the watcher tells that the agent woke up. Each `Stop` also stamps a
-# token for its session so that a later turn supersedes any older watcher.
+# and what follows depends on the kind of work. A subagent or a workflow always
+# finishes and wakes the agent, so a `Stop` with one in flight stays silent and
+# leaves the notification to a later `Stop`. A shell command or a monitor may
+# never wake the agent, since a build exits soon but a dev server never does. A
+# `Stop` with only that kind of work in flight hands off to a detached watcher
+# that notifies only if the session is still idle after a delay. Claude Code
+# writes a `queue-operation` enqueue entry to the transcript before every new
+# turn, which is how the watcher tells that the agent woke up. Each `Stop` also
+# resets a token for its session so that a later turn supersedes any older
+# watcher.
 #
 # Events other than `Stop` always notify immediately.
 
@@ -43,6 +50,8 @@ fi
 message=$1
 payload=$(cat)
 
+[ "${CLAUDE_CODE_SESSION_ATTENDED:-1}" != 0 ] || exit 0
+
 field() {
   printf '%s' "$payload" | jq -r "$1 // empty" 2>/dev/null || true
 }
@@ -57,15 +66,23 @@ fi
 
 session=$(field .session_id)
 transcript=$(field .transcript_path)
-unfinished=$(printf '%s' "$payload" | jq '
+pending=$(printf '%s' "$payload" | jq -r '
   [ (.background_tasks // [])[]
     | select(.status != "completed" and .status != "failed" and .status != "killed")
-  ] | length
-' 2>/dev/null) || unfinished=0
+    | .type
+  ]
+  | if any(.[]; . == "subagent" or . == "workflow") then "awaited"
+    elif length > 0 then "lingering"
+    else "none"
+    end
+' 2>/dev/null) || pending=none
 
-if [ "${unfinished:-0}" -eq 0 ] || [ -z "$session" ] || [ ! -f "$transcript" ]; then
+[ -z "$session" ] || rm -f "$state_dir/$session"
+
+[ "$pending" != awaited ] || exit 0
+
+if [ "$pending" != lingering ] || [ -z "$session" ] || [ ! -f "$transcript" ]; then
   notify "$message" "$cwd"
-  [ -z "$session" ] || rm -f "$state_dir/$session"
   exit 0
 fi
 
